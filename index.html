@@ -2143,6 +2143,7 @@
             let oldPatientName = null;
             let anchorId = null;
             let anchorValue = undefined;
+            const affectedMap = new Map();
 
             if (editId) {
                 baseApptData.id = parseInt(editId, 10);
@@ -2151,7 +2152,9 @@
                 if (index !== -1) {
                     const prevAppt = appointments[index];
                     oldPatientName = prevAppt.patient;
+                    baseApptData.vegaPointed = prevAppt.vegaPointed || false;
                     appointments[index] = baseApptData;
+                    affectedMap.set(baseApptData.id, baseApptData);
 
                     if (!window.isApptCancelled24h(baseApptData) && parsedRemaining !== prevAppt.remainingSessions) {
                         anchorId = baseApptData.id;
@@ -2196,6 +2199,7 @@
                         if (iterationCount > 0) newAppt.isFirstVisit = false;
                         appointments.push(newAppt);
                         createdAppts.push(newAppt);
+                        affectedMap.set(newAppt.id, newAppt);
                         iterationCount++;
                     }
                 }
@@ -2209,20 +2213,36 @@
 
             if (patientNameStr !== 'Indisponible' && patientNameStr !== 'Patient') {
                 appointments.forEach(a => {
+                    let touched = false;
                     if (oldPatientName && oldPatientName !== 'Indisponible' && a.patient && a.patient.toLowerCase() === oldPatientName.toLowerCase()) {
                         a.patient = patientNameStr;
+                        touched = true;
                     }
                     if (a.patient && a.patient.toLowerCase() === patientNameStr.toLowerCase()) {
-                        a.phones = [...phonesArray];
-                        a.note = currentNote;
-                        // rdvNote et cancelReason restent strictement propres à ce RDV
+                        const oldPhonesJson = JSON.stringify(a.phones || []);
+                        const newPhonesJson = JSON.stringify(phonesArray);
+                        if (oldPhonesJson !== newPhonesJson || (a.note || '') !== currentNote) {
+                            a.phones = [...phonesArray];
+                            a.note = currentNote;
+                            touched = true;
+                        }
                     }
+                    if (touched) affectedMap.set(a.id, a);
                 });
             }
 
             const calcResult = (typeof window.recalculatePatientSessions === 'function')
                 ? window.recalculatePatientSessions(patientNameStr, anchorId, anchorValue)
                 : { exceeded: false, lastDate: null };
+
+            // Ajoute les RDVs dont le compteur de séances a été recalculé à la liste à enregistrer
+            if (patientNameStr !== 'Indisponible' && patientNameStr !== 'Patient') {
+                appointments.forEach(a => {
+                    if (a.type !== 'unavailable' && a.patient && a.patient.trim().toLowerCase() === patientNameStr.trim().toLowerCase()) {
+                        affectedMap.set(a.id, a);
+                    }
+                });
+            }
 
             updatePatientSuggestions();
             if (typeof upsertPatientRecord === 'function') {
@@ -2232,7 +2252,7 @@
             const mod = document.getElementById('addApptModal');
             if (mod) mod.style.display = 'none'; 
             renderCalendar();
-            saveData();
+            window.saveAppointmentsToSupabase(Array.from(affectedMap.values()));
 
             if (!editId && calcResult && calcResult.exceeded && calcResult.lastDate) {
                 const frLastDate = window.formatDateFrLong(calcResult.lastDate);
@@ -2289,6 +2309,56 @@
 
         // --- SAUVEGARDE ET CHARGEMENT ---
         window.pendingPointages = window.pendingPointages || {};
+        window.pendingApptLocks = window.pendingApptLocks || {};
+        window.deletedApptIds = window.deletedApptIds || {};
+        window.activeWritesCount = window.activeWritesCount || 0;
+
+        window.mapApptToDbRow = function(a) {
+            return {
+                id: a.id, kine_id: a.kineId, day_index: a.dayIndex, exact_date: a.exactDate,
+                time_str: a.timeStr, duration: a.duration, patient: a.patient,
+                note: a.note, rdv_note: a.rdvNote || '', cancel_reason: a.cancelReason || '',
+                appt_type: a.apptType, status: a.status, is_important: a.isImportant || false,
+                is_first_visit: a.isFirstVisit || false, is_last_visit: a.isLastVisit || false,
+                is_cv: a.isCV || false, is_double: a.isDouble || false,
+                remaining_sessions: a.remainingSessions !== undefined ? a.remainingSessions : null,
+                phones: a.phones || [], vega_pointed: a.vegaPointed || false
+            };
+        };
+
+        // Enregistre UNIQUEMENT les rendez-vous modifiés (évite d'écraser le travail des collègues ou de ressusciter un RDV supprimé)
+        window.saveAppointmentsToSupabase = async function(apptsList) {
+            if (!Array.isArray(apptsList) || apptsList.length === 0) return;
+
+            const now = Date.now();
+            apptsList.forEach(a => {
+                if (a && a.id !== undefined && a.id !== null) {
+                    window.pendingApptLocks[String(a.id)] = {
+                        appt: JSON.parse(JSON.stringify(a)),
+                        expiresAt: now + 8000
+                    };
+                }
+            });
+
+            window.activeWritesCount++;
+            try {
+                let { data: { session } } = await supabaseClient.auth.getSession();
+                if (!session) {
+                    const refreshed = await supabaseClient.auth.refreshSession();
+                    session = refreshed.data?.session;
+                }
+                if (!session) throw new Error("Session expirée");
+
+                const rowsToSave = apptsList.map(window.mapApptToDbRow);
+                const { error } = await supabaseClient.from('appointments').upsert(rowsToSave);
+                if (error) throw error;
+            } catch (err) {
+                console.error("Erreur sauvegarde RDV ciblée :", err);
+                alert("⚠️ Attention : la modification n'a pas pu être enregistrée sur le serveur (connexion instable ou session expirée). Vérifie ton réseau.");
+            } finally {
+                window.activeWritesCount = Math.max(0, window.activeWritesCount - 1);
+            }
+        };
 
         async function loadDataFromSupabase() {
             try {
@@ -2302,15 +2372,43 @@
                         if (row.key === 'secretariatAbsences') secretariatAbsences = row.data;
                     });
                 }
+
+                // Si une sauvegarde est actuellement en cours d'envoi, on ne recharge pas les RDVs par-dessus
+                if (window.activeWritesCount > 0) return;
+
                 const { data: apptData } = await supabaseClient.from('appointments').select('*');
                 if (apptData) {
                     const now = Date.now();
-                    appointments = apptData.map(row => {
+                    const seenIds = new Set();
+                    const mergedAppts = [];
+
+                    apptData.forEach(row => {
+                        const idStr = String(row.id);
+
+                        // Ignore les RDVs supprimés récemment sur cet écran
+                        const delExp = window.deletedApptIds[idStr];
+                        if (delExp) {
+                            if (now < delExp) return;
+                            delete window.deletedApptIds[idStr];
+                        }
+
+                        seenIds.add(idStr);
+
+                        // Conserve la version locale si le RDV vient d'être déplacé/modifié dans les 8 dernières secondes
+                        const lock = window.pendingApptLocks[idStr];
+                        if (lock) {
+                            if (now < lock.expiresAt) {
+                                mergedAppts.push(lock.appt);
+                                return;
+                            }
+                            delete window.pendingApptLocks[idStr];
+                        }
+
                         const pending = window.pendingPointages[row.id];
                         const isProtected = pending && now < pending.expiresAt;
                         if (pending && !isProtected) delete window.pendingPointages[row.id];
 
-                        return {
+                        mergedAppts.push({
                             id: row.id, kineId: row.kine_id, dayIndex: row.day_index, exactDate: row.exact_date,
                             timeStr: row.time_str, duration: row.duration, patient: row.patient,
                             note: row.note, rdvNote: row.rdv_note || '', cancelReason: row.cancel_reason || '',
@@ -2320,12 +2418,23 @@
                             remainingSessions: row.remaining_sessions, phones: row.phones,
                             vegaPointed: isProtected ? pending.value : (row.vega_pointed || false),
                             type: row.patient === 'Indisponible' ? 'unavailable' : 'rdv'
-                        };
+                        });
                     });
+
+                    // Conserve les créations toutes récentes pas encore visibles dans la lecture
+                    Object.keys(window.pendingApptLocks).forEach(idStr => {
+                        const lock = window.pendingApptLocks[idStr];
+                        if (lock && now < lock.expiresAt && !seenIds.has(idStr) && !window.deletedApptIds[idStr]) {
+                            mergedAppts.push(lock.appt);
+                        }
+                    });
+
+                    appointments = mergedAppts;
                 }
             } catch (error) { console.error("Erreur de chargement Supabase:", error); }
         }
 
+        // saveData ne sauvegarde désormais que la configuration générale (plus de réécriture massive des RDVs)
         window.saveData = async function() {
             try {
                 await supabaseClient.from('app_config').upsert([
@@ -2335,19 +2444,6 @@
                     { key: 'holidaysConfig', data: holidaysConfig },
                     { key: 'secretariatAbsences', data: secretariatAbsences }
                 ]);
-                if (appointments && appointments.length > 0) {
-                    const apptsToSave = appointments.map(a => ({
-                        id: a.id, kine_id: a.kineId, day_index: a.dayIndex, exact_date: a.exactDate,
-                        time_str: a.timeStr, duration: a.duration, patient: a.patient,
-                        note: a.note, rdv_note: a.rdvNote || '', cancel_reason: a.cancelReason || '',
-                        appt_type: a.apptType, status: a.status, is_important: a.isImportant || false,
-                        is_first_visit: a.isFirstVisit || false, is_last_visit: a.isLastVisit || false,
-                        is_cv: a.isCV || false, is_double: a.isDouble || false,
-                        remaining_sessions: a.remainingSessions || null,
-                        phones: a.phones || [], vega_pointed: a.vegaPointed || false
-                    }));
-                    await supabaseClient.from('appointments').upsert(apptsToSave);
-                }
             } catch(e) { console.error("Exception saveData :", e); }
         };
 
@@ -2692,11 +2788,21 @@
 
                 const index = appointments.findIndex(a => a.id === apptId);
                 if (index !== -1) {
-                    appointments[index].kineId = kineId;
-                    appointments[index].dayIndex = dayIndex;
-                    appointments[index].exactDate = exactDate; 
-                    appointments[index].timeStr = newTimeStr;
-                    saveData(); renderCalendar();
+                    const movedAppt = appointments[index];
+                    const patName = movedAppt.patient;
+                    movedAppt.kineId = kineId;
+                    movedAppt.dayIndex = dayIndex;
+                    movedAppt.exactDate = exactDate; 
+                    movedAppt.timeStr = newTimeStr;
+
+                    if (patName && patName !== 'Indisponible' && patName !== 'Patient' && typeof window.recalculatePatientSessions === 'function') {
+                        window.recalculatePatientSessions(patName);
+                        const patAppts = appointments.filter(a => a.type !== 'unavailable' && a.patient && a.patient.trim().toLowerCase() === patName.trim().toLowerCase());
+                        window.saveAppointmentsToSupabase(patAppts);
+                    } else {
+                        window.saveAppointmentsToSupabase([movedAppt]);
+                    }
+                    renderCalendar();
                 }
             });
 
@@ -2751,9 +2857,10 @@
                         el.addEventListener('click', async (e) => { 
                             e.stopPropagation(); 
                             if(confirm(`Débloquer ce créneau de ${appt.timeStr} ?`)) {
+                                window.deletedApptIds[String(appt.id)] = Date.now() + 30000;
                                 await supabaseClient.from('appointments').delete().eq('id', appt.id);
                                 appointments = appointments.filter(a => a.id !== appt.id);
-                                saveData(); updatePatientSuggestions(); renderCalendar();
+                                updatePatientSuggestions(); renderCalendar();
                             }
                         });
                     } 
@@ -2870,7 +2977,7 @@
                                     window.toggleSinglePointage(appt.id, newState);
                                 } else {
                                     appt.vegaPointed = newState;
-                                    saveData();
+                                    window.saveAppointmentsToSupabase([appt]);
                                 }
                                 renderCalendar();
                             } else {
@@ -4358,13 +4465,28 @@
                 const targetAppt = editId ? appointments.find(a => String(a.id) === String(editId)) : null;
                 const patName = targetAppt ? targetAppt.patient : null;
 
-                _origDeleteAppointment.apply(this, arguments);
-
-                if (patName) {
-                    window.recalculatePatientSessions(patName);
-                    if (typeof renderCalendar === 'function') renderCalendar();
-                    if (typeof saveData === 'function') saveData();
+                if (editId) {
+                    window.deletedApptIds = window.deletedApptIds || {};
+                    window.deletedApptIds[String(editId)] = Date.now() + 30000;
+                    delete window.pendingApptLocks[String(editId)];
                 }
+
+                const res = _origDeleteAppointment.apply(this, arguments);
+
+                Promise.resolve(res).then(() => {
+                    if (patName) {
+                        window.recalculatePatientSessions(patName);
+                        const remainingPatAppts = appointments.filter(a =>
+                            a.type !== 'unavailable' && a.patient && a.patient.trim().toLowerCase() === patName.trim().toLowerCase()
+                        );
+                        if (remainingPatAppts.length > 0 && typeof window.saveAppointmentsToSupabase === 'function') {
+                            window.saveAppointmentsToSupabase(remainingPatAppts);
+                        }
+                        if (typeof renderCalendar === 'function') renderCalendar();
+                    }
+                });
+
+                return res;
             };
         }
 
@@ -4628,7 +4750,7 @@
                 if (!error) {
                     if (typeof appointments !== 'undefined' && oldName) {
                         const nowStr = new Date().toISOString().split('T')[0];
-                        let changed = false;
+                        const changedAppts = [];
                         appointments.forEach(a => {
                             if (a.patient && a.patient.trim().toLowerCase() === oldName.trim().toLowerCase()) {
                                 a.patient = nameVal;
@@ -4637,10 +4759,12 @@
                                 if (a.exactDate >= nowStr) {
                                     a.isDouble = selectedDoubleKines.includes(a.kineId);
                                 }
-                                changed = true;
+                                changedAppts.push(a);
                             }
                         });
-                        if (changed && typeof saveData === 'function') saveData();
+                        if (changedAppts.length > 0 && typeof window.saveAppointmentsToSupabase === 'function') {
+                            window.saveAppointmentsToSupabase(changedAppts);
+                        }
                     }
                     resetDirectoryPatientForm();
                     await loadPatientsFromSupabase();
@@ -4707,9 +4831,10 @@
             appt.vegaPointed = isPointed;
             window.pendingPointages[appt.id] = {
                 value: isPointed,
-                expiresAt: Date.now() + 5000
+                expiresAt: Date.now() + 8000
             };
 
+            window.activeWritesCount++;
             try {
                 let { data: { session } } = await supabaseClient.auth.getSession();
                 if (!session) {
@@ -4730,6 +4855,8 @@
                 appt.vegaPointed = !isPointed;
                 if (typeof renderCalendar === 'function') renderCalendar();
                 alert("⚠️ Connexion instable : le pointage n'a pas pu être enregistré. Vérifie ton réseau et recoche la séance.");
+            } finally {
+                window.activeWritesCount = Math.max(0, window.activeWritesCount - 1);
             }
         };
 
