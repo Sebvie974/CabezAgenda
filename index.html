@@ -2312,6 +2312,70 @@
         window.pendingApptLocks = window.pendingApptLocks || {};
         window.deletedApptIds = window.deletedApptIds || {};
         window.activeWritesCount = window.activeWritesCount || 0;
+        window._refreshSessionPromise = window._refreshSessionPromise || null;
+
+        // --- MAINTIEN DE LA SESSION SUPABASE OUVERTE EN CONTINU ---
+        window.ensureValidSupabaseSession = async function(forceRefresh = false) {
+            if (typeof supabaseClient === 'undefined' || !supabaseClient.auth) return null;
+
+            // Si un renouvellement est déjà en cours, on attend le même résultat (évite la déconnexion par double appel)
+            if (window._refreshSessionPromise) {
+                return await window._refreshSessionPromise;
+            }
+
+            window._refreshSessionPromise = (async () => {
+                try {
+                    const { data: { session } } = await supabaseClient.auth.getSession();
+                    const nowSec = Math.floor(Date.now() / 1000);
+                    const expiresAt = session?.expires_at || 0;
+
+                    // Renouvelle le jeton s'il est absent, expiré ou expire dans moins de 5 minutes
+                    if (forceRefresh || !session || (expiresAt - nowSec) < 300) {
+                        const { data, error } = await supabaseClient.auth.refreshSession();
+                        if (!error && data?.session) {
+                            return data.session;
+                        }
+                        if (session && expiresAt > nowSec) {
+                            return session;
+                        }
+                        return null;
+                    }
+                    return session;
+                } catch (e) {
+                    console.error("Erreur vérification session Supabase :", e);
+                    return null;
+                } finally {
+                    window._refreshSessionPromise = null;
+                }
+            })();
+
+            return await window._refreshSessionPromise;
+        };
+
+        // Renouvellement automatique toutes les 8 minutes + au réveil de l'onglet ou du PC
+        if (!window._supabaseKeepAliveInstalled) {
+            window._supabaseKeepAliveInstalled = true;
+
+            setInterval(() => {
+                if (typeof window.ensureValidSupabaseSession === 'function') {
+                    window.ensureValidSupabaseSession(false);
+                }
+            }, 8 * 60 * 1000);
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') {
+                    window.ensureValidSupabaseSession(false);
+                }
+            });
+
+            window.addEventListener('focus', () => {
+                window.ensureValidSupabaseSession(false);
+            });
+
+            window.addEventListener('online', () => {
+                window.ensureValidSupabaseSession(false);
+            });
+        }
 
         window.mapApptToDbRow = function(a) {
             return {
@@ -2326,7 +2390,7 @@
             };
         };
 
-        // Enregistre UNIQUEMENT les rendez-vous modifiés (évite d'écraser le travail des collègues ou de ressusciter un RDV supprimé)
+        // Enregistre UNIQUEMENT les rendez-vous modifiés avec renouvellement automatique de session
         window.saveAppointmentsToSupabase = async function(apptsList) {
             if (!Array.isArray(apptsList) || apptsList.length === 0) return;
 
@@ -2342,19 +2406,27 @@
 
             window.activeWritesCount++;
             try {
-                let { data: { session } } = await supabaseClient.auth.getSession();
+                let session = await window.ensureValidSupabaseSession(false);
                 if (!session) {
-                    const refreshed = await supabaseClient.auth.refreshSession();
-                    session = refreshed.data?.session;
+                    session = await window.ensureValidSupabaseSession(true);
                 }
                 if (!session) throw new Error("Session expirée");
 
                 const rowsToSave = apptsList.map(window.mapApptToDbRow);
-                const { error } = await supabaseClient.from('appointments').upsert(rowsToSave);
+                let { error } = await supabaseClient.from('appointments').upsert(rowsToSave);
+
+                // Si le serveur rejette le jeton, on force un renouvellement et on retente une fois
+                if (error) {
+                    const refreshedSession = await window.ensureValidSupabaseSession(true);
+                    if (refreshedSession) {
+                        const retry = await supabaseClient.from('appointments').upsert(rowsToSave);
+                        error = retry.error;
+                    }
+                }
                 if (error) throw error;
             } catch (err) {
                 console.error("Erreur sauvegarde RDV ciblée :", err);
-                alert("⚠️ Attention : la modification n'a pas pu être enregistrée sur le serveur (connexion instable ou session expirée). Vérifie ton réseau.");
+                alert("⚠️ Ta session a expiré après une longue coupure. Actualise la page (F5) pour te reconnecter avant de refaire ta modification.");
             } finally {
                 window.activeWritesCount = Math.max(0, window.activeWritesCount - 1);
             }
@@ -2362,6 +2434,10 @@
 
         async function loadDataFromSupabase() {
             try {
+                if (typeof window.ensureValidSupabaseSession === 'function') {
+                    await window.ensureValidSupabaseSession(false);
+                }
+
                 const { data: configData } = await supabaseClient.from('app_config').select('*');
                 if (configData && configData.length > 0) {
                     configData.forEach(row => {
@@ -2373,7 +2449,6 @@
                     });
                 }
 
-                // Si une sauvegarde est actuellement en cours d'envoi, on ne recharge pas les RDVs par-dessus
                 if (window.activeWritesCount > 0) return;
 
                 const { data: apptData } = await supabaseClient.from('appointments').select('*');
@@ -2385,7 +2460,6 @@
                     apptData.forEach(row => {
                         const idStr = String(row.id);
 
-                        // Ignore les RDVs supprimés récemment sur cet écran
                         const delExp = window.deletedApptIds[idStr];
                         if (delExp) {
                             if (now < delExp) return;
@@ -2394,7 +2468,6 @@
 
                         seenIds.add(idStr);
 
-                        // Conserve la version locale si le RDV vient d'être déplacé/modifié dans les 8 dernières secondes
                         const lock = window.pendingApptLocks[idStr];
                         if (lock) {
                             if (now < lock.expiresAt) {
@@ -2421,7 +2494,6 @@
                         });
                     });
 
-                    // Conserve les créations toutes récentes pas encore visibles dans la lecture
                     Object.keys(window.pendingApptLocks).forEach(idStr => {
                         const lock = window.pendingApptLocks[idStr];
                         if (lock && now < lock.expiresAt && !seenIds.has(idStr) && !window.deletedApptIds[idStr]) {
@@ -2434,9 +2506,11 @@
             } catch (error) { console.error("Erreur de chargement Supabase:", error); }
         }
 
-        // saveData ne sauvegarde désormais que la configuration générale (plus de réécriture massive des RDVs)
         window.saveData = async function() {
             try {
+                if (typeof window.ensureValidSupabaseSession === 'function') {
+                    await window.ensureValidSupabaseSession(false);
+                }
                 await supabaseClient.from('app_config').upsert([
                     { key: 'kinesConfig', data: kinesConfig },
                     { key: 'apptTypesConfig', data: apptTypesConfig },
@@ -4822,7 +4896,7 @@
             }
         };
 
-        // --- SAUVEGARDE UNITAIRE DU POINTAGE (FIABILITÉ MOBILE) ---
+        // --- SAUVEGARDE UNITAIRE DU POINTAGE (FIABILITÉ MOBILE & SESSION CONTINUE) ---
         window.toggleSinglePointage = async function(apptId, isPointed) {
             const appt = appointments.find(a => String(a.id) === String(apptId));
             if (!appt) return;
@@ -4836,17 +4910,27 @@
 
             window.activeWritesCount++;
             try {
-                let { data: { session } } = await supabaseClient.auth.getSession();
+                let session = await window.ensureValidSupabaseSession(false);
                 if (!session) {
-                    const refreshed = await supabaseClient.auth.refreshSession();
-                    session = refreshed.data?.session;
+                    session = await window.ensureValidSupabaseSession(true);
                 }
                 if (!session) throw new Error("Session expirée");
 
-                const { error } = await supabaseClient
+                let { error } = await supabaseClient
                     .from('appointments')
                     .update({ vega_pointed: isPointed })
                     .eq('id', appt.id);
+
+                if (error) {
+                    const refreshedSession = await window.ensureValidSupabaseSession(true);
+                    if (refreshedSession) {
+                        const retry = await supabaseClient
+                            .from('appointments')
+                            .update({ vega_pointed: isPointed })
+                            .eq('id', appt.id);
+                        error = retry.error;
+                    }
+                }
 
                 if (error) throw error;
             } catch (err) {
@@ -4854,7 +4938,7 @@
                 delete window.pendingPointages[appt.id];
                 appt.vegaPointed = !isPointed;
                 if (typeof renderCalendar === 'function') renderCalendar();
-                alert("⚠️ Connexion instable : le pointage n'a pas pu être enregistré. Vérifie ton réseau et recoche la séance.");
+                alert("⚠️ Ta session a expiré ou le réseau est coupé : actualise la page (F5) et recoche la séance.");
             } finally {
                 window.activeWritesCount = Math.max(0, window.activeWritesCount - 1);
             }
