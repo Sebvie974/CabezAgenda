@@ -2310,7 +2310,7 @@
         // =========================================================================
         // VERSION DE L'AGENDA (À incrémenter à chaque mise en ligne, ex: .02, .03)
         // =========================================================================
-        const APP_VERSION = "2026.12.08.01";
+        const APP_VERSION = "2026.12.09.01";
 
         window.pendingPointages = window.pendingPointages || {};
         window.pendingApptLocks = window.pendingApptLocks || {};
@@ -5165,6 +5165,70 @@
         setTimeout(() => {
             if (typeof loadPatientsFromSupabase === 'function') loadPatientsFromSupabase();
         }, 1200);
+
+        // --- AFFICHAGE DE LA SESSION CONNECTÉE SUR L'INTERFACE ---
+        window.updateConnectedSessionBadge = async function(explicitSession = null) {
+            if (typeof supabaseClient === 'undefined' || !supabaseClient.auth) return;
+
+            let session = explicitSession;
+            if (!session) {
+                const { data } = await supabaseClient.auth.getSession();
+                session = data?.session || null;
+            }
+
+            let badge = document.getElementById('connectedSessionBadge');
+            if (!badge) {
+                badge = document.createElement('div');
+                badge.id = 'connectedSessionBadge';
+
+                // Cherche le bouton de déconnexion ou la barre d'en-tête pour s'y intégrer proprement
+                const logoutBtn = document.querySelector('button[onclick*="logout" i], button[onclick*="signout" i], button[onclick*="deconnexion" i], #logoutBtn, .logout-btn');
+                const headerContainer = document.querySelector('header, .header, .top-bar, .header-controls, .toolbar');
+
+                if (logoutBtn && logoutBtn.parentElement) {
+                    badge.style.cssText = 'display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.25); color: #e2e8f0; padding: 4px 10px; border-radius: 20px; font-size: 0.78rem; font-weight: 600; white-space: nowrap;';
+                    logoutBtn.parentElement.insertBefore(badge, logoutBtn);
+                } else if (headerContainer) {
+                    badge.style.cssText = 'display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.25); color: #e2e8f0; padding: 4px 10px; border-radius: 20px; font-size: 0.78rem; font-weight: 600; margin-left: auto; white-space: nowrap;';
+                    headerContainer.appendChild(badge);
+                } else {
+                    badge.style.cssText = 'position: fixed; bottom: 10px; left: 10px; z-index: 9000; display: inline-flex; align-items: center; gap: 6px; background: #1a202c; border: 1px solid #4a5568; color: #e2e8f0; padding: 5px 11px; border-radius: 20px; font-size: 0.78rem; font-weight: 600; box-shadow: 0 2px 8px rgba(0,0,0,0.25);';
+                    document.body.appendChild(badge);
+                }
+            }
+
+            if (session && session.user) {
+                const email = session.user.email || 'Utilisateur connecté';
+                let roleLabel = '';
+
+                if (email.toLowerCase().includes('secretariat')) {
+                    roleLabel = 'Secrétariat';
+                } else if (typeof kinesConfig !== 'undefined' && kinesConfig) {
+                    const matchedKine = Object.values(kinesConfig).find(k => k.email && k.email.toLowerCase() === email.toLowerCase());
+                    if (matchedKine && matchedKine.name) roleLabel = matchedKine.name;
+                }
+
+                const displayText = roleLabel ? `${roleLabel} (${email})` : email;
+                badge.title = `Session active : ${email}`;
+                badge.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #48bb78; display: inline-block; flex-shrink: 0;"></span><span>${displayText}</span>`;
+            } else {
+                badge.title = 'Aucune session active';
+                badge.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #f56565; display: inline-block; flex-shrink: 0;"></span><span>Déconnecté</span>`;
+            }
+        };
+
+        if (typeof supabaseClient !== 'undefined' && supabaseClient.auth && !window._sessionBadgeListenerInstalled) {
+            window._sessionBadgeListenerInstalled = true;
+            supabaseClient.auth.onAuthStateChange((_event, session) => {
+                window.updateConnectedSessionBadge(session);
+            });
+        }
+
+        setTimeout(() => {
+            if (typeof window.updateConnectedSessionBadge === 'function') {
+                window.updateConnectedSessionBadge();
+            }
+        }, 800);
     </script>
 </body>
 </html>
