@@ -2307,13 +2307,112 @@
         let holidaysConfig = [];
         let secretariatAbsences = []; // NOUVEAU : Base pour tes absences
 
-        // --- SAUVEGARDE ET CHARGEMENT ---
+        // =========================================================================
+        // VERSION DE L'AGENDA (À incrémenter à chaque mise en ligne, ex: .02, .03)
+        // =========================================================================
+        const APP_VERSION = "2026.12.08.01";
+
         window.pendingPointages = window.pendingPointages || {};
         window.pendingApptLocks = window.pendingApptLocks || {};
         window.deletedApptIds = window.deletedApptIds || {};
         window.activeWritesCount = window.activeWritesCount || 0;
         window._lastSyncedApptsMap = window._lastSyncedApptsMap || {};
         window._refreshSessionPromise = window._refreshSessionPromise || null;
+        window._versionPublished = window._versionPublished || false;
+        window._pendingReloadTimer = window._pendingReloadTimer || null;
+
+        // --- DÉTECTION DE NOUVELLE VERSION & RECHARGEMENT ANTI-CACHE ---
+        window.isSafeToAutoReload = function() {
+            if (window.activeWritesCount > 0) return false;
+
+            const modals = document.querySelectorAll('.modal-overlay, #addApptModal, #patientsDirectoryModal, #patientHistoryModal, #historyModal');
+            for (const m of modals) {
+                if (m && window.getComputedStyle(m).display !== 'none') {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        window.showUpdateBanner = function(text) {
+            let banner = document.getElementById('appAutoUpdateBanner');
+            if (!banner) {
+                banner = document.createElement('div');
+                banner.id = 'appAutoUpdateBanner';
+                banner.style.cssText = 'position: fixed; bottom: 14px; right: 14px; z-index: 99999; background: #2b6cb0; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 0.85rem; font-weight: 600; box-shadow: 0 4px 14px rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.25); max-width: 340px;';
+                document.body.appendChild(banner);
+            }
+            banner.innerText = text;
+        };
+
+        window.forceHardReloadToVersion = async function(targetVersion) {
+            const cooldownKey = 'agenda_reload_attempt_' + targetVersion;
+            const lastAttempt = parseInt(localStorage.getItem(cooldownKey) || '0', 10);
+            // Sécurité anti-boucle (laisse 45s à GitHub Pages pour propager le fichier)
+            if (lastAttempt && (Date.now() - lastAttempt) < 45000) {
+                return;
+            }
+            localStorage.setItem(cooldownKey, String(Date.now()));
+
+            window.showUpdateBanner(`🔄 Mise à jour de l'agenda (${targetVersion}) en cours...`);
+
+            try {
+                if ('caches' in window) {
+                    const cacheNames = await caches.keys();
+                    await Promise.all(cacheNames.map(name => caches.delete(name)));
+                }
+                if ('serviceWorker' in navigator) {
+                    const regs = await navigator.serviceWorker.getRegistrations();
+                    await Promise.all(regs.map(reg => reg.unregister()));
+                }
+            } catch (e) {
+                console.warn("Nettoyage cache partiel :", e);
+            }
+
+            setTimeout(() => {
+                const url = new URL(window.location.href);
+                url.searchParams.set('v', targetVersion);
+                window.location.replace(url.toString());
+            }, 600);
+        };
+
+        window.checkAndSyncAppVersion = async function(configData) {
+            if (!Array.isArray(configData)) return;
+
+            const versionRow = configData.find(r => r.key === 'appVersion');
+            const remoteVersion = versionRow ? String(versionRow.data || '').trim() : '';
+
+            // 1. Ce poste possède une version plus récente que Supabase -> on publie le nouveau numéro
+            if (!remoteVersion || APP_VERSION > remoteVersion) {
+                if (!window._versionPublished && typeof supabaseClient !== 'undefined') {
+                    window._versionPublished = true;
+                    try {
+                        await supabaseClient.from('app_config').upsert([
+                            { key: 'appVersion', data: APP_VERSION }
+                        ]);
+                    } catch (e) {
+                        window._versionPublished = false;
+                    }
+                }
+                return;
+            }
+
+            // 2. Supabase annonce une version plus récente que ce navigateur/téléphone -> rechargement anti-cache
+            if (remoteVersion > APP_VERSION) {
+                if (window.isSafeToAutoReload()) {
+                    window.forceHardReloadToVersion(remoteVersion);
+                } else if (!window._pendingReloadTimer) {
+                    window.showUpdateBanner(`🔄 Mise à jour prête : l'agenda s'actualisera dès fermeture de cette fenêtre.`);
+                    window._pendingReloadTimer = setInterval(() => {
+                        if (window.isSafeToAutoReload()) {
+                            clearInterval(window._pendingReloadTimer);
+                            window._pendingReloadTimer = null;
+                            window.forceHardReloadToVersion(remoteVersion);
+                        }
+                    }, 2000);
+                }
+            }
+        };
 
         // --- MAINTIEN DE LA SESSION SUPABASE OUVERTE EN CONTINU ---
         window.ensureValidSupabaseSession = async function(forceRefresh = false) {
@@ -2354,11 +2453,20 @@
         if (!window._supabaseKeepAliveInstalled) {
             window._supabaseKeepAliveInstalled = true;
 
+            // Vérification session toutes les 8 minutes
             setInterval(() => {
                 if (typeof window.ensureValidSupabaseSession === 'function') {
                     window.ensureValidSupabaseSession(false);
                 }
             }, 8 * 60 * 1000);
+
+            // Vérification de version en arrière-plan toutes les 2 minutes
+            setInterval(async () => {
+                if (document.visibilityState === 'visible' && typeof supabaseClient !== 'undefined') {
+                    const { data } = await supabaseClient.from('app_config').select('key, data').eq('key', 'appVersion');
+                    if (data) window.checkAndSyncAppVersion(data);
+                }
+            }, 2 * 60 * 1000);
 
             document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'visible') {
@@ -2415,7 +2523,6 @@
                 let rowsToSave = apptsList.map(window.mapApptToDbRow);
                 let { error } = await supabaseClient.from('appointments').upsert(rowsToSave);
 
-                // Si un ID généré par Date.now() dépasse la limite entière de la colonne, on génère un safeId et on retente
                 if (error && error.message && error.message.toLowerCase().includes('out of range')) {
                     apptsList.forEach((a, idx) => {
                         if (typeof a.id === 'number' && a.id > 2147483647) {
@@ -2467,6 +2574,7 @@
                         if (row.key === 'holidaysConfig') holidaysConfig = row.data;
                         if (row.key === 'secretariatAbsences') secretariatAbsences = row.data;
                     });
+                    await window.checkAndSyncAppVersion(configData);
                 }
 
                 if (window.activeWritesCount > 0) return;
