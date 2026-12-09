@@ -2320,8 +2320,9 @@
         window._refreshSessionPromise = window._refreshSessionPromise || null;
         window._versionPublished = window._versionPublished || false;
         window._pendingReloadTimer = window._pendingReloadTimer || null;
+        window._isReloadingVersion = window._isReloadingVersion || false;
 
-        // --- DÉTECTION DE NOUVELLE VERSION & RECHARGEMENT ANTI-CACHE ---
+        // --- DÉTECTION DE NOUVELLE VERSION & RECHARGEMENT ANTI-CACHE PWA ---
         window.isSafeToAutoReload = function() {
             if (window.activeWritesCount > 0) return false;
 
@@ -2346,15 +2347,10 @@
         };
 
         window.forceHardReloadToVersion = async function(targetVersion) {
-            const cooldownKey = 'agenda_reload_attempt_' + targetVersion;
-            const lastAttempt = parseInt(localStorage.getItem(cooldownKey) || '0', 10);
-            // Sécurité anti-boucle (laisse 45s à GitHub Pages pour propager le fichier)
-            if (lastAttempt && (Date.now() - lastAttempt) < 45000) {
-                return;
-            }
-            localStorage.setItem(cooldownKey, String(Date.now()));
+            if (window._isReloadingVersion) return;
+            window._isReloadingVersion = true;
 
-            window.showUpdateBanner(`🔄 Mise à jour de l'agenda (${targetVersion}) en cours...`);
+            window.showUpdateBanner(`🔄 Nouvelle version (${targetVersion}) détectée, mise à jour...`);
 
             try {
                 if ('caches' in window) {
@@ -2369,40 +2365,71 @@
                 console.warn("Nettoyage cache partiel :", e);
             }
 
-            setTimeout(() => {
-                const url = new URL(window.location.href);
-                url.searchParams.set('v', targetVersion);
-                window.location.replace(url.toString());
-            }, 600);
+            // Force le navigateur / la PWA à écraser son cache HTTP et vérifie que GitHub Pages a bien propagé le fichier
+            const baseUrl = window.location.origin + window.location.pathname;
+            let ready = false;
+
+            for (let attempt = 0; attempt < 12; attempt++) {
+                try {
+                    const res = await fetch(baseUrl, { cache: 'reload' });
+                    if (res.ok) {
+                        const freshHtml = await res.text();
+                        if (freshHtml.includes(targetVersion)) {
+                            ready = true;
+                            break;
+                        }
+                    }
+                } catch (e) {
+                    // Réseau momentanément indisponible, on retente
+                }
+                window.showUpdateBanner(`⏳ Synchronisation GitHub (${targetVersion})...`);
+                await new Promise(r => setTimeout(r, 8000));
+            }
+
+            if (ready) {
+                window.showUpdateBanner(`✅ Application de la mise à jour (${targetVersion})...`);
+                setTimeout(() => {
+                    window.location.replace(baseUrl);
+                }, 400);
+            } else {
+                window._isReloadingVersion = false;
+            }
         };
 
-        window.checkAndSyncAppVersion = async function(configData) {
-            if (!Array.isArray(configData)) return;
+        window.checkAndSyncAppVersion = async function(configData = null) {
+            if (typeof supabaseClient === 'undefined') return;
 
-            const versionRow = configData.find(r => r.key === 'appVersion');
+            let rows = configData;
+            if (!Array.isArray(rows)) {
+                const { data } = await supabaseClient.from('app_config').select('key, data').eq('key', 'appVersion');
+                rows = data || [];
+            }
+
+            const versionRow = rows.find(r => r.key === 'appVersion');
             const remoteVersion = versionRow ? String(versionRow.data || '').trim() : '';
 
-            // 1. Ce poste possède une version plus récente que Supabase -> on publie le nouveau numéro
+            // 1. Ce poste possède une version plus récente que Supabase -> on publie le nouveau numéro une fois connecté
             if (!remoteVersion || APP_VERSION > remoteVersion) {
-                if (!window._versionPublished && typeof supabaseClient !== 'undefined') {
-                    window._versionPublished = true;
-                    try {
-                        await supabaseClient.from('app_config').upsert([
-                            { key: 'appVersion', data: APP_VERSION }
-                        ]);
-                    } catch (e) {
-                        window._versionPublished = false;
+                if (!window._versionPublished) {
+                    const session = await window.ensureValidSupabaseSession(false);
+                    if (!session) return; // Réessaiera automatiquement dès que la session sera prête
+
+                    const { error } = await supabaseClient.from('app_config').upsert([
+                        { key: 'appVersion', data: APP_VERSION }
+                    ]);
+                    if (!error) {
+                        window._versionPublished = true;
                     }
                 }
                 return;
             }
 
-            // 2. Supabase annonce une version plus récente que ce navigateur/téléphone -> rechargement anti-cache
+            // 2. Supabase annonce une version plus récente que ce navigateur/smartphone -> rechargement anti-cache
             if (remoteVersion > APP_VERSION) {
                 if (window.isSafeToAutoReload()) {
                     window.forceHardReloadToVersion(remoteVersion);
                 } else if (!window._pendingReloadTimer) {
-                    window.showUpdateBanner(`🔄 Mise à jour prête : l'agenda s'actualisera dès fermeture de cette fenêtre.`);
+                    window.showUpdateBanner(`🔄 Mise à jour (${remoteVersion}) prête : s'appliquera à la fermeture de cette fenêtre.`);
                     window._pendingReloadTimer = setInterval(() => {
                         if (window.isSafeToAutoReload()) {
                             clearInterval(window._pendingReloadTimer);
@@ -2460,26 +2487,29 @@
                 }
             }, 8 * 60 * 1000);
 
-            // Vérification de version en arrière-plan toutes les 2 minutes
-            setInterval(async () => {
-                if (document.visibilityState === 'visible' && typeof supabaseClient !== 'undefined') {
-                    const { data } = await supabaseClient.from('app_config').select('key, data').eq('key', 'appVersion');
-                    if (data) window.checkAndSyncAppVersion(data);
-                }
-            }, 2 * 60 * 1000);
-
-            document.addEventListener('visibilitychange', () => {
+            // Vérification de version en arrière-plan toutes les 60 secondes
+            setInterval(() => {
                 if (document.visibilityState === 'visible') {
-                    window.ensureValidSupabaseSession(false);
+                    window.checkAndSyncAppVersion(null);
+                }
+            }, 60 * 1000);
+
+            // Vérification immédiate dès le réveil de l'application sur smartphone ou PC
+            document.addEventListener('visibilitychange', async () => {
+                if (document.visibilityState === 'visible') {
+                    await window.ensureValidSupabaseSession(false);
+                    await window.checkAndSyncAppVersion(null);
                 }
             });
 
-            window.addEventListener('focus', () => {
-                window.ensureValidSupabaseSession(false);
+            window.addEventListener('focus', async () => {
+                await window.ensureValidSupabaseSession(false);
+                await window.checkAndSyncAppVersion(null);
             });
 
-            window.addEventListener('online', () => {
-                window.ensureValidSupabaseSession(false);
+            window.addEventListener('online', async () => {
+                await window.ensureValidSupabaseSession(false);
+                await window.checkAndSyncAppVersion(null);
             });
         }
 
@@ -2575,6 +2605,8 @@
                         if (row.key === 'secretariatAbsences') secretariatAbsences = row.data;
                     });
                     await window.checkAndSyncAppVersion(configData);
+                } else {
+                    await window.checkAndSyncAppVersion(null);
                 }
 
                 if (window.activeWritesCount > 0) return;
@@ -5181,7 +5213,6 @@
                 badge = document.createElement('div');
                 badge.id = 'connectedSessionBadge';
 
-                // Cherche le bouton de déconnexion ou la barre d'en-tête pour s'y intégrer proprement
                 const logoutBtn = document.querySelector('button[onclick*="logout" i], button[onclick*="signout" i], button[onclick*="deconnexion" i], #logoutBtn, .logout-btn');
                 const headerContainer = document.querySelector('header, .header, .top-bar, .header-controls, .toolbar');
 
@@ -5197,6 +5228,8 @@
                 }
             }
 
+            const shortVer = (typeof APP_VERSION !== 'undefined') ? `v${APP_VERSION.slice(-5)}` : '';
+
             if (session && session.user) {
                 const email = session.user.email || 'Utilisateur connecté';
                 let roleLabel = '';
@@ -5209,10 +5242,11 @@
                 }
 
                 const displayText = roleLabel ? `${roleLabel} (${email})` : email;
-                badge.title = `Session active : ${email}`;
-                badge.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #48bb78; display: inline-block; flex-shrink: 0;"></span><span>${displayText}</span>`;
+                const verTag = shortVer ? `<span style="opacity: 0.65; font-size: 0.7rem; margin-left: 4px;">• ${shortVer}</span>` : '';
+                badge.title = `Session active : ${email} | Version : ${typeof APP_VERSION !== 'undefined' ? APP_VERSION : ''}`;
+                badge.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #48bb78; display: inline-block; flex-shrink: 0;"></span><span>${displayText}${verTag}</span>`;
             } else {
-                badge.title = 'Aucune session active';
+                badge.title = `Aucune session active | Version : ${typeof APP_VERSION !== 'undefined' ? APP_VERSION : ''}`;
                 badge.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #f56565; display: inline-block; flex-shrink: 0;"></span><span>Déconnecté</span>`;
             }
         };
@@ -5221,6 +5255,9 @@
             window._sessionBadgeListenerInstalled = true;
             supabaseClient.auth.onAuthStateChange((_event, session) => {
                 window.updateConnectedSessionBadge(session);
+                if (session && typeof window.checkAndSyncAppVersion === 'function') {
+                    window.checkAndSyncAppVersion(null);
+                }
             });
         }
 
