@@ -2310,7 +2310,7 @@
         // =========================================================================
         // VERSION DE L'AGENDA (À incrémenter à chaque mise en ligne, ex: .02, .03)
         // =========================================================================
-        const APP_VERSION = "2026.12.09.01";
+        const APP_VERSION = "2026.12.29.02";
 
         window.pendingPointages = window.pendingPointages || {};
         window.pendingApptLocks = window.pendingApptLocks || {};
@@ -2611,7 +2611,38 @@
 
                 if (window.activeWritesCount > 0) return;
 
-                const { data: apptData } = await supabaseClient.from('appointments').select('*');
+                // Charge TOUS les rendez-vous par paquets de 1000 (contourne la limite par défaut de Supabase)
+                const pageSize = 1000;
+                let from = 0;
+                let apptData = [];
+                let fetchError = null;
+
+                while (true) {
+                    const { data: chunk, error } = await supabaseClient
+                        .from('appointments')
+                        .select('*')
+                        .order('id', { ascending: true })
+                        .range(from, from + pageSize - 1);
+
+                    if (error) {
+                        fetchError = error;
+                        break;
+                    }
+                    if (!chunk || chunk.length === 0) break;
+
+                    apptData = apptData.concat(chunk);
+                    if (chunk.length < pageSize) break;
+                    from += pageSize;
+                }
+
+                if (fetchError) {
+                    console.error("Erreur lecture table appointments :", fetchError);
+                    return;
+                }
+
+                // Re-vérifie qu'aucune sauvegarde n'a démarré pendant la lecture multi-pages
+                if (window.activeWritesCount > 0) return;
+
                 if (apptData) {
                     const now = Date.now();
                     const seenIds = new Set();
